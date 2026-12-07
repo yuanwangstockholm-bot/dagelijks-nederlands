@@ -1,5 +1,5 @@
 // 修改内容后把版本号 +1，iPhone 上重新打开 app 两次即可更新
-const CACHE = "dn-v1";
+const CACHE = "dn-v2";
 const FILES = ["./", "./index.html", "./style.css", "./app.js", "./data.js", "./manifest.webmanifest",
   "./icons/icon-180.png", "./icons/icon-192.png", "./icons/icon-512.png"];
 
