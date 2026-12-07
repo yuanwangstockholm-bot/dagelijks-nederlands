@@ -79,31 +79,58 @@ function grade(id, g) {
 }
 function addCard(id) { if (!S.cards[id]) { S.cards[id] = { i: 0, e: 2.5, r: 0, l: 0, due: today() + 1 }; S.stats.newWords++; save(); } }
 
+// ---------- iOS 音频通道 ----------
+// Safari 16.4+ 的 Audio Session API：播放时设为 playback（静音键开着也能出声），录音时设为 play-and-record
+function setSession(t) { try { if (navigator.audioSession) navigator.audioSession.type = t; } catch (e) { } }
+setSession("playback");
+const player = new Audio(); player.setAttribute("playsinline", ""); player.preload = "auto";
+const DIAG = { ttsErr: "", recErr: "", playErr: "", asrErr: "" };
+
 // ---------- 语音合成 ----------
 let VOICES = [];
-function loadVoices() { VOICES = (speechSynthesis.getVoices() || []).filter(v => /^nl/i.test(v.lang)); }
+function loadVoices() { try { VOICES = (speechSynthesis.getVoices() || []).filter(v => /^nl/i.test(v.lang)); } catch (e) { } }
 if ("speechSynthesis" in window) { loadVoices(); speechSynthesis.onvoiceschanged = loadVoices; }
+// iOS 要求第一次发声发生在用户点击里：第一次触摸时“解锁”语音和音频
+let unlocked = false;
+function unlockAudio() {
+  if (unlocked) return; unlocked = true;
+  setSession("playback");
+  try { const u = new SpeechSynthesisUtterance(" "); u.volume = 0; u.lang = "nl-NL"; speechSynthesis.speak(u); } catch (e) { }
+  loadVoices();
+}
+document.addEventListener("touchend", unlockAudio, { capture: true, once: false });
+document.addEventListener("click", unlockAudio, { capture: true, once: false });
+
 function voiceFor(speaker) {
   if (!VOICES.length) loadVoices();
-  let main = VOICES.find(v => v.name === S.settings.voice) || VOICES.find(v => /nl-NL/i.test(v.lang)) || VOICES[0];
-  if (speaker === "B" && VOICES.length > 1) return VOICES.find(v => v !== main && /nl-NL/i.test(v.lang)) || VOICES.find(v => v !== main) || main;
+  const main = VOICES.find(v => v.name === S.settings.voice) || VOICES.find(v => /nl[-_]NL/i.test(v.lang)) || VOICES[0];
+  if (speaker === "B" && VOICES.length > 1) return VOICES.find(v => v !== main && /nl[-_]NL/i.test(v.lang)) || VOICES.find(v => v !== main) || main;
   return main;
 }
+function stopSpeech() { try { if (speechSynthesis.speaking || speechSynthesis.pending) speechSynthesis.cancel(); } catch (e) { } }
 function speak(text, opts = {}) {
   return new Promise(res => {
-    if (!("speechSynthesis" in window)) { toast("此浏览器不支持语音"); return res(); }
+    if (!("speechSynthesis" in window)) { DIAG.ttsErr = "不支持 speechSynthesis"; toast("此浏览器不支持语音"); return res(); }
+    if (Rec.mr) return res(); // 录音时不朗读
+    setSession("playback");
     const u = new SpeechSynthesisUtterance(text.replace(/\|/g, ""));
     u.lang = "nl-NL"; const v = voiceFor(opts.speaker); if (v) u.voice = v;
-    u.rate = (opts.rate || 1) * S.settings.rate * 0.95;
-    u.onstart = () => opts.onstart && opts.onstart();
+    u.rate = Math.min(2, Math.max(.3, (opts.rate || 1) * S.settings.rate * 0.95)); u.volume = 1;
+    u.onstart = () => { DIAG.ttsErr = ""; opts.onstart && opts.onstart(); };
     let done = false; const fin = () => { if (!done) { done = true; res(); } };
-    u.onend = u.onerror = fin;
-    setTimeout(fin, 2500 + text.length * 120 / (u.rate || 1)); // 兜底：语音事件丢失时不会卡住
-    try { if (!opts.queue) speechSynthesis.cancel(); speechSynthesis.speak(u); } catch (e) { fin(); }
+    u.onend = fin; u.onerror = e => { DIAG.ttsErr = e.error || "error"; fin(); };
+    setTimeout(fin, 2500 + text.length * 120 / u.rate); // 兜底：语音事件丢失时不会卡住
+    try {
+      // iOS 的已知问题：cancel() 后立即 speak() 会被吞掉，所以只在真的在说话时才 cancel，并稍等一下
+      const busy = !opts.queue && (speechSynthesis.speaking || speechSynthesis.pending);
+      if (busy) speechSynthesis.cancel();
+      speechSynthesis.resume();
+      if (busy) setTimeout(() => speechSynthesis.speak(u), 80); else speechSynthesis.speak(u);
+    } catch (e) { DIAG.ttsErr = e.message; fin(); }
   });
 }
 async function speakLines(lines, rate, onLine) {
-  speechSynthesis.cancel();
+  stopSpeech();
   for (let i = 0; i < lines.length; i++) {
     if (speakLines._stop) break;
     onLine && onLine(i);
@@ -115,30 +142,40 @@ async function speakLines(lines, rate, onLine) {
 
 // ---------- 录音 ----------
 const Rec = {
-  mr: null, chunks: [], t0: 0, stream: null,
+  mr: null, chunks: [], t0: 0, stream: null, type: "",
   async start() {
-    this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const type = MediaRecorder.isTypeSupported("audio/mp4") ? "audio/mp4" : "audio/webm";
-    this.mr = new MediaRecorder(this.stream, { mimeType: type }); this.chunks = [];
-    this.mr.ondataavailable = e => e.data.size && this.chunks.push(e.data);
-    this.mr.start(); this.t0 = Date.now();
+    stopSpeech(); setSession("play-and-record");
+    this.stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } });
+    this.type = ["audio/mp4", "audio/aac", "audio/webm;codecs=opus", "audio/webm"].find(t => window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(t)) || "";
+    this.mr = this.type ? new MediaRecorder(this.stream, { mimeType: this.type }) : new MediaRecorder(this.stream);
+    this.chunks = [];
+    this.mr.ondataavailable = e => { if (e.data && e.data.size) this.chunks.push(e.data); };
+    this.mr.start(500); this.t0 = Date.now();
   },
   stop() {
     return new Promise(res => {
       if (!this.mr) return res(null);
-      this.mr.onstop = () => {
+      const mr = this.mr;
+      mr.onstop = () => {
         const sec = (Date.now() - this.t0) / 1000; S.stats.recSec += sec; save();
-        this.stream.getTracks().forEach(t => t.stop());
-        res({ url: URL.createObjectURL(new Blob(this.chunks, { type: this.mr.mimeType })), sec });
-        this.mr = null;
+        this.stream.getTracks().forEach(t => t.stop()); this.mr = null; setSession("playback");
+        const blob = new Blob(this.chunks, { type: mr.mimeType || this.type || "audio/mp4" });
+        if (!blob.size) { DIAG.recErr = "录到的音频是空的"; return res(null); }
+        DIAG.recErr = ""; res({ url: URL.createObjectURL(blob), sec, size: blob.size, type: blob.type });
       };
-      this.mr.stop();
+      try { mr.requestData && mr.state === "recording" && mr.requestData(); } catch (e) { }
+      mr.stop();
     });
   }
 };
+function playUrl(url) {
+  setSession("playback"); stopSpeech();
+  player.src = url; player.currentTime = 0;
+  return player.play().then(() => { DIAG.playErr = ""; }).catch(e => { DIAG.playErr = e.name + ": " + e.message; toast("回放失败：" + e.name); });
+}
 // 录音按钮组件：返回 html，并在 bindRec 中绑定
 function recHTML(id) {
-  return `<div class="row" style="margin-top:8px">
+  return `<div class="row" style="margin-top:8px;flex-wrap:wrap">
     <button class="ib rec" data-rec="${id}">🎙 录音</button>
     <button class="ib" data-play="${id}" style="display:none">▶ 回放</button>
     ${ASR && S.settings.asr ? `<button class="ib" data-asr="${id}">✓ 打分</button>` : ""}
@@ -147,44 +184,59 @@ function recHTML(id) {
 const recUrls = {};
 function bindRec(root, targets) {
   root.querySelectorAll("[data-rec]").forEach(b => b.onclick = async () => {
-    const id = b.dataset.rec;
+    const id = b.dataset.rec, out = root.querySelector("#res-" + id);
     if (Rec.mr) {
       const r = await Rec.stop(); b.classList.remove("on"); b.textContent = "🎙 重录";
-      if (r) { recUrls[id] = r.url; const p = root.querySelector(`[data-play="${id}"]`); p.style.display = ""; new Audio(r.url).play(); }
-      addXP(5, true);
+      if (r) { recUrls[id] = r.url; root.querySelector(`[data-play="${id}"]`).style.display = ""; out.textContent = `录好了 ${Math.round(r.sec)} 秒，点「回放」听听自己`; addXP(5, true); }
+      else out.textContent = "没录到声音，请再试一次（说话时按钮应为红色闪烁）";
     } else {
-      speechSynthesis.cancel();
-      try { await Rec.start(); b.classList.add("on"); b.textContent = "⏹ 停止"; }
-      catch (e) { toast("无法使用麦克风：请在设置中允许，并确保网址是 https"); }
+      try { await Rec.start(); b.classList.add("on"); b.textContent = "⏹ 停止"; out.textContent = "正在录音…说完点「停止」"; }
+      catch (e) { setSession("playback"); DIAG.recErr = e.name + ": " + e.message; out.textContent = micHelp(e); }
     }
   });
-  root.querySelectorAll("[data-play]").forEach(b => b.onclick = () => recUrls[b.dataset.play] && new Audio(recUrls[b.dataset.play]).play());
+  root.querySelectorAll("[data-play]").forEach(b => b.onclick = () => recUrls[b.dataset.play] && playUrl(recUrls[b.dataset.play]));
   root.querySelectorAll("[data-asr]").forEach(b => b.onclick = () => {
-    const id = b.dataset.asr, target = targets && targets[id];
-    listen(b, txt => {
-      const out = root.querySelector("#res-" + id);
-      if (!target) { out.innerHTML = `识别到：<b>${esc(txt)}</b>`; return; }
+    const id = b.dataset.asr, target = targets && targets[id], out = root.querySelector("#res-" + id);
+    if (Rec.mr) return toast("先停止录音");
+    out.textContent = "请对着手机说…";
+    listen(b, (txt, err) => {
+      if (err) { out.textContent = err; return; }
+      if (!target) { out.innerHTML = `识别到：<b>${esc(txt || "（没听清）")}</b>`; return; }
       const sc = scoreSpeech(target, txt);
       out.innerHTML = `识别到：<b>${esc(txt || "（没听清）")}</b><br>得分 <b style="color:${sc >= 80 ? "var(--gr)" : sc >= 50 ? "#b45309" : "var(--rd)"}">${sc}</b> / 100 ${sc >= 80 ? "👏" : sc >= 50 ? "加油" : "再试一次"}`;
       if (sc >= 80) addXP(5, true);
     });
   });
 }
+function micHelp(e) {
+  if (!navigator.mediaDevices) return "无法录音：网址必须是 https（请用 GitHub Pages 的网址打开）";
+  if (e.name === "NotAllowedError") return "麦克风被拒绝：iPhone 设置 → Safari → 麦克风 → 允许；或删除主屏幕图标后重新添加，再次打开时点「允许」";
+  if (e.name === "NotFoundError") return "没有找到麦克风";
+  return "无法录音：" + e.name + " " + e.message;
+}
 
 // ---------- 语音识别（Safari 支持时）----------
 const ASRClass = window.SpeechRecognition || window.webkitSpeechRecognition;
 const ASR = !!ASRClass;
+const ASRMSG = {
+  "not-allowed": "语音识别被拒绝：需要允许麦克风和语音识别权限。",
+  "service-not-allowed": "iPhone 没开听写：设置 → 通用 → 键盘 → 打开「启用听写」。如果已开启，从主屏幕打开的 app 可能不支持识别，用 Safari 直接打开网址试试。",
+  "no-speech": "没听到声音，靠近一点再说一次。",
+  "audio-capture": "麦克风被占用，稍等再试。",
+  "network": "语音识别需要联网。",
+  "language-not-supported": "这台设备不支持荷兰语识别：设置 → 通用 → 键盘 → 添加荷兰语键盘后再试。"
+};
 function listen(btn, cb) {
-  try {
-    speechSynthesis.cancel();
-    const r = new ASRClass(); r.lang = "nl-NL"; r.interimResults = false; r.maxAlternatives = 1;
-    btn.classList.add("on"); btn.textContent = "👂 在听…";
-    let got = "";
-    r.onresult = e => { got = e.results[0][0].transcript; };
-    r.onerror = e => { if (e.error === "not-allowed") toast("需要允许语音识别权限"); };
-    r.onend = () => { btn.classList.remove("on"); btn.textContent = "✓ 打分"; cb(got); };
-    r.start();
-  } catch (e) { toast("语音识别不可用，请用录音回放"); }
+  let r;
+  try { stopSpeech(); r = new ASRClass(); } catch (e) { DIAG.asrErr = e.message; return cb("", "语音识别不可用：" + e.message); }
+  r.lang = "nl-NL"; r.interimResults = false; r.maxAlternatives = 1; r.continuous = false;
+  btn.classList.add("on"); btn.textContent = "👂 在听…";
+  let got = "", err = "";
+  r.onresult = e => { got = e.results[0][0].transcript; };
+  r.onerror = e => { err = e.error; DIAG.asrErr = e.error; };
+  r.onend = () => { clearTimeout(t); btn.classList.remove("on"); btn.textContent = "✓ 打分"; setSession("playback"); cb(got, err && err !== "aborted" ? (ASRMSG[err] || "识别出错：" + err) : ""); };
+  const t = setTimeout(() => { try { r.stop(); } catch (e) { } }, 9000);
+  try { r.start(); } catch (e) { DIAG.asrErr = e.message; btn.classList.remove("on"); btn.textContent = "✓ 打分"; cb("", "无法启动识别：" + e.message); }
 }
 function scoreSpeech(target, said) {
   const t = norm(target).split(" "), s = new Set(norm(said).split(" "));
@@ -203,7 +255,7 @@ let TAB = "home";
 document.querySelectorAll("#tabs button").forEach(b => b.onclick = () => { TAB = b.dataset.tab; route(); });
 function route() {
   document.querySelectorAll("#tabs button").forEach(b => b.classList.toggle("on", b.dataset.tab === TAB));
-  document.body.classList.remove("insession"); speechSynthesis.cancel();
+  document.body.classList.remove("insession"); stopSpeech();
   ({ home: renderHome, words: renderWords, trophy: renderTrophy, settings: renderSettings })[TAB]();
   renderTop(); window.scrollTo(0, 0);
 }
@@ -264,7 +316,7 @@ function head() {
 function bindHead() { $("#quit").onclick = () => { if (confirm("退出本次学习？进度不会记为完成。")) { SES = null; clearInterval(startSession._iv); route(); } }; }
 function next() { SES.i++; runStep(); }
 function runStep() {
-  speechSynthesis.cancel(); window.scrollTo(0, 0);
+  stopSpeech(); window.scrollTo(0, 0);
   const s = SES.steps[SES.i];
   ({ warm: stepWarm, vocab: stepVocab, review: stepReview, listen: stepListen, speak: stepSpeak, bossquiz: stepBossQuiz, bosstalk: stepBossTalk, end: stepEnd })[s]();
 }
@@ -573,6 +625,7 @@ function renderTrophy() {
 function renderSettings() {
   loadVoices();
   view.innerHTML = `<h1>Instellingen</h1>
+  <button class="btn" id="diag">🔧 声音与麦克风自检</button>
   <div class="card"><h3>声音</h3>
     ${VOICES.length ? `<select id="vc">${VOICES.map(v => `<option ${v.name === S.settings.voice ? "selected" : ""}>${esc(v.name)}</option>`).join("")}</select>`
       : `<p class="note">没有找到荷兰语声音。请在 iPhone 设置 → 辅助功能 → 朗读内容 → 声音 → 荷兰语 中下载 Xander 或 Ellen（增强版）。</p>`}
@@ -594,6 +647,7 @@ function renderSettings() {
   $("#rt").oninput = e => { S.settings.rate = +e.target.value; $("#rv").textContent = S.settings.rate; save(); };
   $("#pd").oninput = e => { S.settings.perDay = +e.target.value; $("#pv").textContent = S.settings.perDay; save(); };
   const a = $("#asr"); if (a) a.onchange = () => { S.settings.asr = a.checked; save(); };
+  $("#diag").onclick = renderDiag;
   $("#test").onclick = () => speak("Goedemorgen! Ik leer elke dag een beetje Nederlands.");
   $("#back").onclick = () => { S.pos = Math.max(0, S.pos - 1); save(); renderSettings(); };
   $("#fwd").onclick = () => { S.pos++; save(); renderSettings(); };
@@ -609,6 +663,43 @@ function renderSettings() {
       .catch(() => toast("文件格式不对"));
   };
   $("#reset").onclick = () => { if (confirm("确定清空所有学习记录？不可恢复。")) { localStorage.removeItem(KEY); location.reload(); } };
+}
+
+
+// ---------- 自检页 ----------
+function renderDiag() {
+  loadVoices();
+  const ua = navigator.userAgent, ios = (ua.match(/OS (\d+)_(\d+)/) || []).slice(1).join(".");
+  const info = [
+    ["iOS 版本", ios || "（非 iOS）"],
+    ["打开方式", (navigator.standalone || matchMedia("(display-mode: standalone)").matches) ? "主屏幕 app" : "浏览器"],
+    ["https", location.protocol === "https:" ? "是" : "否 ⚠️（录音需要 https）"],
+    ["荷兰语声音", VOICES.length ? VOICES.map(v => v.name).join(", ") : "无 ⚠️"],
+    ["音频通道 API", navigator.audioSession ? "支持" : "不支持（静音键打开时可能没声音）"],
+    ["录音 MediaRecorder", window.MediaRecorder ? "支持" : "不支持 ⚠️"],
+    ["语音识别", ASR ? "有" : "无"]
+  ];
+  view.innerHTML = `<h1>自检</h1>
+  <div class="card">${info.map(([k, v]) => `<div class="wl"><span class="mu">${k}</span><span style="text-align:right;max-width:60%">${esc(v)}</span></div>`).join("")}</div>
+  <div class="card"><h3>1. 朗读</h3><p class="mu">点按钮后应听到 “Hallo Jane, dit is een test.”</p>
+    <button class="ib" id="t1">🔊 测试朗读</button><div class="mu" id="r1"></div></div>
+  <div class="card"><h3>2. 录音与回放</h3><p class="mu">点「录音」说一句话，再点「停止」，然后点「回放」。</p>${recHTML("diag")}<div class="mu" id="r2"></div></div>
+  <div class="card"><h3>3. 语音识别</h3><p class="mu">点按钮后说 “Goedemorgen”。</p>${ASR ? `<button class="ib" id="t3">✓ 测试识别</button>` : "此设备没有网页语音识别"}<div class="mu" id="r3"></div></div>
+  <div class="card"><h3>检查结果</h3><pre id="rep" style="white-space:pre-wrap;font-size:12px;margin:0"></pre>
+    <button class="btn sec" id="copy">复制结果发给 Claude</button></div>
+  <button class="btn ghost" id="back">← 返回设置</button>`;
+  bindRec(view, {});
+  const rep = () => { $("#rep").textContent = info.map(x => x.join(": ")).join("\n") + `\n朗读错误: ${DIAG.ttsErr || "无"}\n录音错误: ${DIAG.recErr || "无"}\n回放错误: ${DIAG.playErr || "无"}\n识别错误: ${DIAG.asrErr || "无"}\nUA: ${ua}`; };
+  rep(); setInterval(() => $("#rep") && rep(), 1000);
+  $("#t1").onclick = () => {
+    let started = false; $("#r1").textContent = "播放中…";
+    speak("Hallo Jane, dit is een test.", { onstart: () => started = true }).then(() => {
+      $("#r1").textContent = started ? "✅ 朗读事件正常。如果没听到声音：检查音量和静音键" : `⚠️ 朗读没有开始${DIAG.ttsErr ? "（" + DIAG.ttsErr + "）" : ""}。请检查是否安装了荷兰语声音，或重启 app 再试`;
+    });
+  };
+  const t3 = $("#t3"); if (t3) t3.onclick = () => listen(t3, (txt, err) => { $("#r3").textContent = err || (txt ? "✅ 识别到：" + txt : "没识别到内容"); });
+  $("#copy").onclick = () => { navigator.clipboard.writeText($("#rep").textContent).then(() => toast("已复制"), () => toast("复制失败，请截图")); };
+  $("#back").onclick = renderSettings;
 }
 
 // ---------- 启动 ----------
